@@ -1,98 +1,74 @@
-import { render, screen, fireEvent } from '@/test/setup'
+import { screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { monitorsApi } from '@/api/monitors'
+import type { Monitor } from '@/api/types'
 import { NewMonitorPage } from '@/pages/NewMonitorPage'
+import { renderWithProviders } from '@/test/render'
 
-describe('MonitorForm', () => {
-  it('renders the monitor creation form', () => {
-    render(<NewMonitorPage />)
+const ORG_ID = 'org-1'
 
-    const form = screen.getByRole('form')
-    expect(form).toBeInTheDocument()
+function renderForm() {
+  return renderWithProviders(<NewMonitorPage />, {
+    path: `/orgs/${ORG_ID}/monitors/new`,
+    route: '/orgs/:orgId/monitors/new',
+  })
+}
 
-    const nameInput = screen.getByLabelText('Name')
-    expect(nameInput).toBeInTheDocument()
+describe('NewMonitorPage', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
 
-    const urlInput = screen.getByLabelText('URL')
-    expect(urlInput).toBeInTheDocument()
+  it('renders every field of the form', () => {
+    renderForm()
 
-    const methodSelect = screen.getByLabelText('Method')
-    expect(methodSelect).toBeInTheDocument()
+    for (const label of [
+      'Name',
+      /^URL/, // the label also wraps the field's hint text
+      'Method',
+      'Interval',
+      'Timeout (ms)',
+      'Expected status code',
+      'Max latency (ms)',
+      'Body contains',
+      'Body does not contain',
+    ]) {
+      expect(screen.getByLabelText(label)).toBeInTheDocument()
+    }
+    expect(screen.getByRole('group', { name: 'Assertions' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create monitor' })).toBeInTheDocument()
+  })
 
-    const intervalSelect = screen.getByLabelText('Interval')
-    expect(intervalSelect).toBeInTheDocument()
+  it('offers every HTTP method', () => {
+    renderForm()
 
-    const timeoutInput = screen.getByLabelText('Timeout (ms)')
-    expect(timeoutInput).toBeInTheDocument()
+    const options = Array.from(
+      (screen.getByLabelText('Method') as HTMLSelectElement).options,
+      (o) => o.value,
+    )
+    expect(options).toEqual(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
+  })
 
-    const assertionsFieldset = screen.getByRole('fieldset', {
-      name: /Assertions/,
+  it('sends only the assertions that were filled in', async () => {
+    const create = vi
+      .spyOn(monitorsApi, 'create')
+      .mockResolvedValue({ id: 'mon-1', name: 'API' } as Monitor)
+    const user = userEvent.setup()
+    renderForm()
+
+    await user.type(screen.getByLabelText('Name'), 'API')
+    await user.type(screen.getByLabelText(/^URL/), '  https://api.example.com/health ')
+    await user.type(screen.getByLabelText('Expected status code'), '200')
+    await user.type(screen.getByLabelText('Body contains'), 'ok')
+    await user.click(screen.getByRole('button', { name: 'Create monitor' }))
+
+    expect(create).toHaveBeenCalledWith(ORG_ID, {
+      name: 'API',
+      url: 'https://api.example.com/health',
+      method: 'GET',
+      interval_s: 60,
+      timeout_ms: 5000,
+      assertions: { status_code: 200, body_contains: 'ok' },
     })
-    expect(assertionsFieldset).toBeInTheDocument()
-  })
-
-  it('renders method options', () => {
-    render(<NewMonitorPage />)
-
-    const methodSelect = screen.getByLabelText('Method')
-    const options = methodSelect.findAll('option')
-    expect(options.length).toBeGreaterThan(0)
-    expect(options).toContain('GET')
-    expect(options).toContain('POST')
-  })
-
-  it('renders interval options', () => {
-    render(<NewMonitorPage />)
-
-    const intervalSelect = screen.getByLabelText('Interval')
-    const options = intervalSelect.findAll('option')
-    expect(options.length).toBeGreaterThan(0)
-  })
-
-  it('renders assertion fields', () => {
-    render(<NewMonitorPage />)
-
-    const statusCodeInput = screen.getByLabelText('Expected status code')
-    expect(statusCodeInput).toBeInTheDocument()
-
-    const maxLatencyInput = screen.getByLabelText('Max latency (ms)')
-    expect(maxLatencyInput).toBeInTheDocument()
-
-    const bodyContainsInput = screen.getByLabelText('Body contains')
-    expect(bodyContainsInput).toBeInTheDocument()
-
-    const bodyNotContainsInput = screen.getByLabelText('Body does not contain')
-    expect(bodyNotContainsInput).toBeInTheDocument()
-  })
-
-  it('renders create monitor button', () => {
-    render(<NewMonitorPage />)
-
-    const createButton = screen.getByRole('button', { name: /create monitor/i })
-    expect(createButton).toBeInTheDocument()
-  })
-
-  it('renders cancel link', () => {
-    render(<NewMonitorPage />)
-
-    const cancelLink = screen.getByRole('link', { name: /cancel/i })
-    expect(cancelLink).toBeInTheDocument()
-  })
-
-  it('handles input changes for assertions', () => {
-    render(<NewMonitorPage />)
-
-    const bodyContainsInput = screen.getByLabelText('Body contains')
-    fireEvent.input(bodyContainsInput, {
-      target: { value: 'status:"ok"' },
-    })
-
-    const updatedInput = screen.getByLabelText('Body contains')
-    expect(updatedInput).toHaveValue('status:"ok"')
-  })
-
-  it('handles submit', () => {
-    render(<NewMonitorPage />)
-
-    const form = screen.getByRole('form')
-    fireEvent.submit(form)
   })
 })

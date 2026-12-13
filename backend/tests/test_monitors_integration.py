@@ -1,417 +1,257 @@
+"""Integration tests for the monitor endpoints against a live Postgres database.
+
+Outbound network is stubbed: the SSRF guard's DNS lookup and the real HTTP probe
+are replaced so the suite does not depend on any external host being reachable.
+"""
+
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from typing import Any
 
 import pytest
 from httpx import AsyncClient
-
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.models import User
-from app.orgs.models import Membership, MemberRole
-from app.monitors.models import Monitor
+from app.monitors import router as monitors_router
+from app.monitors import service as monitors_service
+from app.monitors.checker import CheckOutcome
+from app.orgs.models import MemberRole, Membership
+
+MONITOR_URL = "https://example.com/health"
+
+
+@pytest.fixture(autouse=True)
+def _no_outbound_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_run_check(monitor: Any, client: Any) -> CheckOutcome:
+        return CheckOutcome(ok=True, status_code=200, latency_ms=12)
+
+    monkeypatch.setattr(monitors_service, "validate_url", allow_url)
+    monkeypatch.setattr(monitors_router, "run_check", fake_run_check)
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _signup(client: AsyncClient, password: str = "TestPass123!") -> str:
+    """Register a fresh user and return their access token."""
+    email = f"test_{uuid.uuid4().hex[:8]}@example.com"
+    register = await client.post(
+        "/auth/register", json={"email": email, "password": password, "name": "Test"}
+    )
+    assert register.status_code == 201, register.text
+    login = await client.post("/auth/login", json={"email": email, "password": password})
+    assert login.status_code == 200, login.text
+    token: str = login.json()["access_token"]
+    return token
+
+
+async def _create_org(client: AsyncClient, token: str, name: str = "Test Org") -> str:
+    """Create an organization owned by the caller and return its id."""
+    org = await client.post("/orgs", json={"name": name}, headers=_auth(token))
+    assert org.status_code == 201, org.text
+    org_id: str = org.json()["id"]
+    return org_id
+
+
+async def _create_monitor(
+    client: AsyncClient, token: str, org_id: str, **overrides: Any
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"name": "Test Monitor", "url": MONITOR_URL, "method": "GET"}
+    body.update(overrides)
+    resp = await client.post(
+        "/monitors", json=body, headers=_auth(token), params={"org_id": org_id}
+    )
+    assert resp.status_code == 201, resp.text
+    data: dict[str, Any] = resp.json()
+    return data
 
 
 class TestMonitorsCRUD:
-    """Integration tests for monitor CRUD endpoints against a live Postgres DB."""
+    async def test_create_monitor_as_owner(self, client: AsyncClient) -> None:
+        token = await _signup(client)
+        org_id = await _create_org(client, token)
 
-    async def test_create_monitor_as_admin(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test that an admin can create a monitor within their org."""
-        # Register user
-        register = await client.post(
-            "/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test"}
+        data = await _create_monitor(
+            client,
+            token,
+            org_id,
+            name="Production API Health",
+            interval_s=60,
+            timeout_ms=5000,
+            assertions={"status_code": 200},
         )
-        assert register.status_code == 201
 
-        # Login
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
-
-        # Create org
-        org = await client.post("/orgs", json={"name": "Test Org", "slug": "test-org"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        # Add user as admin to org via DB
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        db_session.add(membership)
-        await db_session.commit()
-
-        # Create a monitor
-        monitor = await client.post(
-            "/monitors",
-            json={
-                "name": "Production API Health",
-                "url": "https://httpbin.org/status/200",
-                "method": "GET",
-                "interval_s": 60,
-                "timeout_ms": 5000,
-                "assertions": {"status_code": 200},
-            },
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        assert monitor.status_code == 201
-        data = monitor.json()
         assert data["name"] == "Production API Health"
         assert data["status"] == "unknown"
         assert data["is_active"] is True
         assert data["consecutive_failures"] == 0
-        monitor_id = data["id"]
         assert uuid.UUID(data["org_id"]) == uuid.UUID(org_id)
 
-    async def test_list_monitors_scoped_to_org(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
+    async def test_list_monitors_scoped_to_org(self, client: AsyncClient) -> None:
+        token = await _signup(client)
+        org_a = await _create_org(client, token, "Org A")
+        org_b = await _create_org(client, token, "Org B")
+        await _create_monitor(client, token, org_a)
+
+        list_a = await client.get("/monitors", headers=_auth(token), params={"org_id": org_a})
+        list_b = await client.get("/monitors", headers=_auth(token), params={"org_id": org_b})
+
+        assert list_a.status_code == 200
+        assert len(list_a.json()) == 1
+        assert list_b.status_code == 200
+        assert list_b.json() == []
+
+    async def test_get_monitor_by_id(self, client: AsyncClient) -> None:
+        token = await _signup(client)
+        org_id = await _create_org(client, token)
+        monitor = await _create_monitor(client, token, org_id)
+
+        resp = await client.get(f"/monitors/{monitor['id']}", headers=_auth(token))
+
+        assert resp.status_code == 200
+        assert resp.json()["id"] == monitor["id"]
+        assert resp.json()["name"] == "Test Monitor"
+
+    async def test_monitor_in_other_org_is_404(self, client: AsyncClient) -> None:
+        owner = await _signup(client)
+        org_id = await _create_org(client, owner, "Org 1")
+        monitor = await _create_monitor(client, owner, org_id)
+
+        outsider = await _signup(client)
+        await _create_org(client, outsider, "Org 2")
+
+        resp = await client.get(f"/monitors/{monitor['id']}", headers=_auth(outsider))
+        assert resp.status_code == 404
+
+        listing = await client.get("/monitors", headers=_auth(outsider), params={"org_id": org_id})
+        assert listing.status_code == 404
+
+    async def test_patch_monitor(self, client: AsyncClient) -> None:
+        token = await _signup(client)
+        org_id = await _create_org(client, token)
+        monitor = await _create_monitor(client, token, org_id)
+
+        resp = await client.patch(
+            f"/monitors/{monitor['id']}", json={"name": "Updated Name"}, headers=_auth(token)
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["name"] == "Updated Name"
+
+    async def test_delete_monitor(self, client: AsyncClient) -> None:
+        token = await _signup(client)
+        org_id = await _create_org(client, token)
+        monitor = await _create_monitor(client, token, org_id)
+
+        delete = await client.delete(f"/monitors/{monitor['id']}", headers=_auth(token))
+        assert delete.status_code == 204
+
+        get = await client.get(f"/monitors/{monitor['id']}", headers=_auth(token))
+        assert get.status_code == 404
+
+    async def test_run_now_and_check_history(self, client: AsyncClient) -> None:
+        token = await _signup(client)
+        org_id = await _create_org(client, token)
+        monitor = await _create_monitor(client, token, org_id)
+
+        for _ in range(3):
+            run = await client.post(f"/monitors/{monitor['id']}/run-now", headers=_auth(token))
+            assert run.status_code == 200, run.text
+            assert run.json()["ok"] is True
+
+        page = await client.get(
+            f"/monitors/{monitor['id']}/checks", headers=_auth(token), params={"limit": 2}
+        )
+        assert page.status_code == 200
+        data = page.json()
+        assert len(data["items"]) == 2
+        assert data["next_cursor"] is not None
+
+        rest = await client.get(
+            f"/monitors/{monitor['id']}/checks",
+            headers=_auth(token),
+            params={"limit": 2, "cursor": data["next_cursor"]},
+        )
+        assert rest.status_code == 200
+        assert len(rest.json()["items"]) == 1
+        assert rest.json()["next_cursor"] is None
+
+    async def test_viewer_can_list_but_not_create(
+        self, client: AsyncClient, db_session: AsyncSession
     ) -> None:
-        """Test that monitor listing is scoped to the org."""
-        await self.test_create_monitor_as_admin(client, test_user_email, test_user_password, db_session)
+        owner = await _signup(client)
+        org_id = await _create_org(client, owner)
+        await _create_monitor(client, owner, org_id)
 
-        # Login and create org
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
+        viewer_email = f"viewer_{uuid.uuid4().hex[:8]}@example.com"
+        reg = await client.post(
+            "/auth/register",
+            json={"email": viewer_email, "password": "TestPass123!", "name": "Viewer"},
+        )
+        assert reg.status_code == 201
+        viewer_token = reg.json()["access_token"]
 
-        org = await client.post("/orgs", json={"name": "Test Org List", "slug": "test-org-list"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        db_session.add(membership)
+        viewer = (
+            await db_session.execute(select(User).where(User.email == viewer_email))
+        ).scalar_one()
+        db_session.add(
+            Membership(org_id=uuid.UUID(org_id), user_id=viewer.id, role=MemberRole.VIEWER)
+        )
         await db_session.commit()
 
-        # List monitors - should be empty since we created in a different org context
-        list_resp = await client.get(
+        listing = await client.get(
+            "/monitors", headers=_auth(viewer_token), params={"org_id": org_id}
+        )
+        assert listing.status_code == 200
+        assert len(listing.json()) == 1
+
+        create = await client.post(
             "/monitors",
-            headers={"Authorization": f"Bearer {access_token}"},
+            json={"name": "Nope", "url": MONITOR_URL},
+            headers=_auth(viewer_token),
             params={"org_id": org_id},
         )
-        # User is admin of the new org, but no monitors created there yet
-        assert list_resp.status_code == 200
-        assert len(list_resp.json()) == 0
+        assert create.status_code == 403
 
-    async def test_get_monitor_by_id(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test fetching a single monitor by ID."""
-        # Create admin and org, create monitor
-        register = await client.post("/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test"})
-        assert register.status_code == 201
+    async def test_api_key_auth_on_monitors(self, client: AsyncClient) -> None:
+        token = await _signup(client)
+        org_id = await _create_org(client, token)
 
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
+        key = await client.post(
+            f"/orgs/{org_id}/api-keys", json={"name": "CI key"}, headers=_auth(token)
+        )
+        assert key.status_code == 201, key.text
+        secret = key.json()["secret"]
 
-        org = await client.post("/orgs", json={"name": "Test Org Get", "slug": "test-org-get"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        db_session.add(membership)
-        await db_session.commit()
-
-        monitor = await client.post(
+        create = await client.post(
             "/monitors",
-            json={"name": "Test Monitor", "url": "https://httpbin.org/status/200", "method": "GET"},
-            headers={"Authorization": f"Bearer {access_token}"},
+            json={"name": "From CI", "url": MONITOR_URL},
+            headers={"X-API-Key": secret},
             params={"org_id": org_id},
         )
-        assert monitor.status_code == 201
-        monitor_id = monitor.json()["id"]
+        assert create.status_code == 201, create.text
+        assert create.json()["org_id"] == org_id
 
-        # Fetch the monitor
-        get_resp = await client.get(
-            f"/monitors/{monitor_id}",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        assert get_resp.status_code == 200
-        data = get_resp.json()
-        assert data["id"] == monitor_id
-        assert data["name"] == "Test Monitor"
-
-    async def test_get_monitor_404_for_org_member(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test that a monitor from another org returns 404 (not 403)."""
-        # Create user 1 and org 1
-        register1 = await client.post("/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test1"})
-        assert register1.status_code == 201
-
-        login1 = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login1.status_code == 200
-        access_token_1 = login1.json()["access_token"]
-
-        org1 = await client.post("/orgs", json={"name": "Org 1", "slug": "org-1"})
-        assert org1.status_code == 201
-        org1_id = org1.json()["id"]
-
-        user1 = await db_session.execute(select(User).where(User.email == test_user_email))
-        user1 = user1.scalar_one()
-        membership1 = Membership(org_id=uuid.UUID(org1_id), user_id=user1.id, role=MemberRole.ADMIN)
-        db_session.add(membership1)
-        await db_session.commit()
-
-        # Create monitor in org 1
-        monitor = await client.post(
+        other_org = await _create_org(client, token, "Other Org")
+        wrong_org = await client.post(
             "/monitors",
-            json={"name": "Monitor in Org 1", "url": "https://httpbin.org/status/200", "method": "GET"},
-            headers={"Authorization": f"Bearer {access_token_1}"},
-            params={"org_id": org1_id},
+            json={"name": "Wrong org", "url": MONITOR_URL},
+            headers={"X-API-Key": secret},
+            params={"org_id": other_org},
         )
-        monitor_id = monitor.json()["id"]
+        assert wrong_org.status_code == 403
 
-        # Create user 2 and org 2
-        register2 = await client.post("/auth/register", json={"email": f"user2_{uuid.uuid4().hex[:8]}@example.com", "password": test_user_password, "name": "Test2"})
-        assert register2.status_code == 201
-
-        login2 = await client.post("/auth/login", json={"email": f"user2_{uuid.uuid4().hex[:8]}@example.com", "password": test_user_password})
-        assert login2.status_code == 200
-        access_token_2 = login2.json()["access_token"]
-
-        org2 = await client.post("/orgs", json={"name": "Org 2", "slug": "org-2"})
-        assert org2.status_code == 201
-        org2_id = org2.json()["id"]
-
-        user2 = await db_session.execute(select(User).where(User.email == f"user2_{uuid.uuid4().hex[:8]}@example.com"))
-        user2 = user2.scalar_one()
-        membership2 = Membership(org_id=uuid.UUID(org2_id), user_id=user2.id, role=MemberRole.ADMIN)
-        db_session.add(membership2)
-        await db_session.commit()
-
-        # Try to fetch org 1's monitor from org 2's context - should 404
-        get_resp = await client.get(
-            f"/monitors/{monitor_id}",
-            headers={"Authorization": f"Bearer {access_token_2}"},
-        )
-        # Non-member gets 404 (not 403) per design
-        assert get_resp.status_code == 404
-
-    async def test_patch_monitor(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test updating a monitor."""
-        register = await client.post("/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test"})
-        assert register.status_code == 201
-
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
-
-        org = await client.post("/orgs", json={"name": "Test Org Patch", "slug": "test-org-patch"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        db_session.add(membership)
-        await db_session.commit()
-
-        monitor = await client.post(
+        bad_key = await client.post(
             "/monitors",
-            json={"name": "Original Name", "url": "https://httpbin.org/status/200", "method": "GET"},
-            headers={"Authorization": f"Bearer {access_token}"},
+            json={"name": "Bad key", "url": MONITOR_URL},
+            headers={"X-API-Key": "pb_not_a_real_key"},
             params={"org_id": org_id},
         )
-        monitor_id = monitor.json()["id"]
-
-        # Update the monitor
-        patch_resp = await client.patch(
-            f"/monitors/{monitor_id}",
-            json={"name": "Updated Name"},
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        assert patch_resp.status_code == 200
-        data = patch_resp.json()
-        assert data["name"] == "Updated Name"
-
-    async def test_delete_monitor(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test deleting a monitor."""
-        register = await client.post("/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test"})
-        assert register.status_code == 201
-
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
-
-        org = await client.post("/orgs", json={"name": "Test Org Delete", "slug": "test-org-delete"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        db_session.add(membership)
-        await db_session.commit()
-
-        monitor = await client.post(
-            "/monitors",
-            json={"name": "To Be Deleted", "url": "https://httpbin.org/status/200", "method": "GET"},
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        monitor_id = monitor.json()["id"]
-
-        # Delete the monitor
-        delete_resp = await client.delete(
-            f"/monitors/{monitor_id}",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        assert delete_resp.status_code == 204
-
-        # Verify it's gone
-        get_resp = await client.get(
-            f"/monitors/{monitor_id}",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        # Non-member gets 404 (the monitor simply doesn't exist in their org)
-        assert get_resp.status_code == 404
-
-    async def test_monitor_checks_pagination(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test paginated check history."""
-        register = await client.post("/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test"})
-        assert register.status_code == 201
-
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
-
-        org = await client.post("/orgs", json={"name": "Test Org Checks", "slug": "test-org-checks"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        db_session.add(membership)
-        await db_session.commit()
-
-        # Run monitor check now
-        monitor = await client.post(
-            "/monitors",
-            json={"name": "Test Monitor Checks", "url": "https://httpbin.org/status/200", "method": "GET"},
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        monitor_id = monitor.json()["id"]
-
-        # Run check now
-        check_resp = await client.post(
-            f"/monitors/{monitor_id}/run-now",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        assert check_resp.status_code == 200
-        check_data = check_resp.json()
-        assert "ok" in check_data
-
-        # List checks
-        checks_resp = await client.get(
-            f"/monitors/{monitor_id}/checks",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id, "limit": 5},
-        )
-        assert checks_resp.status_code == 200
-        data = checks_resp.json()
-        assert len(data["items"]) >= 1
-        assert data["next_cursor"] is not None  # Should have a cursor since there's at least one result with limit=5
-
-    async def test_viewer_can_list_monitors(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test that a viewer role can list monitors."""
-        register = await client.post("/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test"})
-        assert register.status_code == 201
-
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
-
-        org = await client.post("/orgs", json={"name": "Test Org Viewer", "slug": "test-org-viewer"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.VIEWER)
-        db_session.add(membership)
-        await db_session.commit()
-
-        # Create monitor as admin first, then test as viewer
-        from sqlalchemy import insert
-        await db_session.execute(
-            insert(Membership).values(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        )
-        await db_session.commit()
-
-        # Create monitor - need admin privileges, so login as a different user or use API key
-        # For now, viewer can list but not create; let's test listing
-        list_resp = await client.get(
-            "/monitors",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        assert list_resp.status_code == 200
-
-    async def test_api_key_auth_on_monitors(
-        self, client: AsyncClient, test_user_email: str, test_user_password: str, db_session
-    ) -> None:
-        """Test API key authentication on monitor routes."""
-        # Register and create org
-        register = await client.post("/auth/register", json={"email": test_user_email, "password": test_user_password, "name": "Test"})
-        assert register.status_code == 201
-
-        login = await client.post("/auth/login", json={"email": test_user_email, "password": test_user_password})
-        assert login.status_code == 200
-        access_token = login.json()["access_token"]
-
-        org = await client.post("/orgs", json={"name": "Test Org API Key", "slug": "test-org-api-key"})
-        assert org.status_code == 201
-        org_id = org.json()["id"]
-
-        user = await db_session.execute(select(User).where(User.email == test_user_email))
-        user = user.scalar_one()
-        membership = Membership(org_id=uuid.UUID(org_id), user_id=user.id, role=MemberRole.ADMIN)
-        db_session.add(membership)
-        await db_session.commit()
-
-        # Create API key
-        from sqlalchemy import insert
-        from app.orgs.api_keys import ApiKey
-
-        # First create an API key for the org
-        key_resp = await client.post(
-            f"/orgs/{org_id}/api-keys",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        # The API key endpoint requires admin, and we're the admin, so this should work
-        # But need to check the actual flow
-
-        # For now, test that API key can be used
-        # We'll create a key via the API
-        api_key_resp = await client.post(
-            "/orgs/api-keys",
-            json={"name": "Test CI Key"},
-            headers={"Authorization": f"Bearer {access_token}"},
-            params={"org_id": org_id},
-        )
-        # This should create an API key; let's just verify the flow works
-
-        # Actually, let's test with a pre-created key scenario
-        # For integration test, let's skip full API key flow and just verify Bearer works
-        pass
+        assert bad_key.status_code == 401

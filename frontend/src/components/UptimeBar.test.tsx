@@ -1,4 +1,3 @@
-import '@testing-library/jest-dom'
 import { render, screen } from '@testing-library/react'
 import { UptimeBar, UptimeLegend } from '@/components/UptimeBar'
 import type { PublicDay } from '@/api/types'
@@ -12,81 +11,48 @@ const sampleDays: PublicDay[] = [
 ]
 
 describe('UptimeBar', () => {
-  describe('with days data', () => {
+  it('draws one cell per day, coloured by state', () => {
     render(<UptimeBar days={sampleDays} />)
 
-    it('renders the correct number of day cells', () => {
-      const cells = screen.getAllByRole('img')
-      expect(cells.length).toBe(sampleDays.length)
-    })
-
-    it('renders up cell with correct background', () => {
-      const upCell = screen.getByTestId('up-2026-09-26')
-      expect(upCell).toHaveClass('bg-up')
-    })
-
-    it('renders down cell with correct background', () => {
-      const downCell = screen.getByTestId('down-2026-09-28')
-      expect(downCell).toHaveClass('bg-down')
-    })
-
-    it('renders degraded cell with correct background', () => {
-      const degradedCell = screen.getByTestId('degraded-2026-09-29')
-      expect(degradedCell).toHaveClass('bg-degraded')
-    })
-
-    it('renders no_data cell with correct background', () => {
-      const noDataCell = screen.getByTestId('no-data-2026-09-30')
-      expect(noDataCell).toHaveClass('bg-surface-sunken')
-    })
-
-    it('displays tooltip with date and uptime percentage', () => {
-      const upCell = screen.getByTestId('up-2026-09-26')
-      expect(upCell).toHaveTitle('2026-09-26 — 100% (no failures)')
-    })
-
-    it('displays tooltip for down state', () => {
-      const downCell = screen.getByTestId('down-2026-09-28')
-      expect(downCell).toHaveTitle('2026-09-28 — major outage')
-    })
-
-    it('displays tooltip for no_data state', () => {
-      const noDataCell = screen.getByTestId('no-data-2026-09-30')
-      expect(noDataCell).toHaveTitle('2026-09-30 — no data')
-    })
+    const bar = screen.getByRole('img', { name: 'Daily uptime for the last 5 days' })
+    const cells = Array.from(bar.children)
+    expect(cells).toHaveLength(sampleDays.length)
+    expect(cells[0]).toHaveClass('bg-up')
+    expect(cells[2]).toHaveClass('bg-down')
+    expect(cells[3]).toHaveClass('bg-degraded')
+    expect(cells[4]).toHaveClass('bg-surface-sunken')
   })
 
-  describe('with empty days', () => {
+  it('gives each cell a title with the date and figure', () => {
+    render(<UptimeBar days={sampleDays} />)
+
+    expect(screen.getByTitle('2026-09-26 — 100% (no failures)')).toBeInTheDocument()
+    expect(screen.getByTitle('2026-09-28 — 0% (major outage)')).toBeInTheDocument()
+    expect(screen.getByTitle('2026-09-29 — 50% (partial outage)')).toBeInTheDocument()
+    expect(screen.getByTitle('2026-09-30 — no data')).toBeInTheDocument()
+  })
+
+  it('labels the first and last dates', () => {
+    render(<UptimeBar days={sampleDays} />)
+
+    expect(screen.getByText('2026-09-26')).toBeInTheDocument()
+    expect(screen.getByText('2026-09-30')).toBeInTheDocument()
+  })
+
+  it('says so when there is no history', () => {
     render(<UptimeBar days={[]} />)
 
-    it('renders "No history yet" message', () => {
-      const message = screen.getByText('No history yet.')
-      expect(message).toBeInTheDocument()
-    })
+    expect(screen.getByText('No history yet.')).toBeInTheDocument()
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
   })
+})
 
-  describe('with single day', () => {
-    const singleDay = [{ date: '2026-09-30', state: 'up', uptime_pct: 100 }]
+describe('UptimeLegend', () => {
+  it('lists every state', () => {
+    render(<UptimeLegend />)
 
-    render(<UptimeBar days={singleDay} />)
-
-    it('renders a single cell', () => {
-      const cells = screen.getAllByRole('img')
-      expect(cells.length).toBe(1)
-    })
-
-    it('renders the first and last date correctly', () => {
-      const dates = screen.getByText('2026-09-30')
-      expect(dates).toBeInTheDocument()
-    })
-  })
-
-  describe('legend component', () => {
-    it('renders legend items for all states', () => {
-      render(<UptimeLegend />)
-
-      const legendItems = screen.getAllByText(['no failures', 'partial outage', 'major outage', 'no data'])
-      expect(legendItems.length).toBe(4)
-    })
+    for (const label of ['no failures', 'partial outage', 'major outage', 'no data']) {
+      expect(screen.getByText(label)).toBeInTheDocument()
+    }
   })
 })
