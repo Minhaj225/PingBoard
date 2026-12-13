@@ -1,46 +1,47 @@
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
 from uuid import uuid4
 
+# The app reads its configuration from the environment through the cached
+# `get_settings()`, and `app.core.db` builds its engine at import time, so the
+# test configuration must be in the environment before any `app` import.
+# Only TEST_DATABASE_URL / TEST_REDIS_URL are honoured, never DATABASE_URL:
+# the suite drops every table when it finishes, so it must not be pointed at a
+# development database by accident.
+os.environ["ENV"] = "test"
+os.environ["DATABASE_URL"] = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql+asyncpg://pingboard:pingboard@localhost:5433/pingboard_test"
+)
+os.environ["REDIS_URL"] = os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/1")
+os.environ.setdefault("JWT_SECRET", "test-secret-key-that-is-at-least-32-chars-long")
+# Relaxed so the suite is not throttled by its own requests.
+os.environ["AUTH_RATE_LIMIT"] = "100000"
+os.environ["PUBLIC_RATE_LIMIT"] = "100000"
+os.environ["WRITE_RATE_LIMIT"] = "100000"
+
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.core.config import Settings, get_settings
 from app.core.db import Base
-from app.core.models_registry import __all__ as _  # noqa: F401 - ensures models are imported
+from app.core.models_registry import __all__ as _  # noqa: F401 - registers models
 from app.main import create_app
 
+get_settings.cache_clear()
 
-# Override settings for test environment
+
 @pytest.fixture(scope="session")
 def test_settings() -> Settings:
-    """Return settings configured for integration tests."""
-    import os
-
-    # Use test database URL from env or default to test database
-    test_db_url = os.environ.get(
-        "TEST_DATABASE_URL",
-        "postgresql+asyncpg://pingboard:pingboard@localhost:5433/pingboard_test",
-    )
-    test_redis_url = os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/1")
-
-    return Settings(
-        ENV="test",
-        DATABASE_URL=test_db_url,
-        REDIS_URL=test_redis_url,
-        JWT_SECRET="test-secret-key-that-is-at-least-32-chars-long",
-        JWT_ALGORITHM="HS256",
-        ACCESS_TOKEN_EXPIRE_MINUTES=15,
-        REFRESH_TOKEN_EXPIRE_DAYS=30,
-        AUTH_RATE_LIMIT=1000,  # Relaxed for tests
-        PUBLIC_RATE_LIMIT=1000,
-        WRITE_RATE_LIMIT=1000,
-        CORS_ORIGINS=["http://localhost:5173"],
-        FRONTEND_URL="http://localhost:5173",
-    )
+    """Return the settings the app runs with during tests."""
+    return get_settings()
 
 
 @pytest.fixture(scope="session")
@@ -90,7 +91,6 @@ async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
         yield db_session
 
     app = create_app()
-    app.dependency_overrides[get_settings] = lambda: test_settings
     # We need to override the db dependency - let's check how it's done in the app
 
     from app.core.db import get_db

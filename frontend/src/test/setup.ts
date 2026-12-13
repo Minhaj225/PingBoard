@@ -1,6 +1,7 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
+import { cleanup } from '@testing-library/react'
+import { afterEach } from 'vitest'
 
-export const cleanup = async () => {
-  // Cleanup after each test
-  await new Promise((resolve) => setTimeout(resolve, 0))
-}
+afterEach(() => {
+  cleanup()
+})

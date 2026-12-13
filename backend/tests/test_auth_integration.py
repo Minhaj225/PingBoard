@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
-from uuid import UUID
 
-import pytest
 from httpx import AsyncClient
 
 from app.auth.models import RefreshToken
-from app.core.security import create_access_token, decode_access_token
+from app.core.security import create_access_token
 
 
 class TestAuthRegister:
@@ -189,9 +187,10 @@ class TestAuthLogout:
         )
         response = await client.post("/auth/logout")
         assert response.status_code == 204
-        # Cookie should be cleared
-        assert "pb_refresh" in response.cookies
-        assert response.cookies["pb_refresh"] == ""
+        # Cookie should be cleared: an expiring Set-Cookie for the refresh cookie
+        set_cookie = response.headers.get("set-cookie", "")
+        assert set_cookie.startswith("pb_refresh=")
+        assert "max-age=0" in set_cookie.lower() or "expires=" in set_cookie.lower()
 
         # Refresh should now fail
         response = await client.post("/auth/refresh")
@@ -221,9 +220,7 @@ class TestAuthMe:
         access_token = register_response.json()["access_token"]
 
         # Call /me with bearer token
-        response = await client.get(
-            "/auth/me", headers={"Authorization": f"Bearer {access_token}"}
-        )
+        response = await client.get("/auth/me", headers={"Authorization": f"Bearer {access_token}"})
         assert response.status_code == 200
         data = response.json()
         assert data["email"] == test_user_email
@@ -236,7 +233,9 @@ class TestAuthMe:
     async def test_me_rejects_expired_token(self, client: AsyncClient) -> None:
         # Create an expired token
         expired_token = create_access_token(uuid.uuid4(), expires_in=timedelta(seconds=-1))
-        response = await client.get("/auth/me", headers={"Authorization": f"Bearer {expired_token}"})
+        response = await client.get(
+            "/auth/me", headers={"Authorization": f"Bearer {expired_token}"}
+        )
         assert response.status_code == 401
 
 
@@ -268,9 +267,7 @@ class TestAuthTokenValidation:
 
     async def test_alg_none_rejected(self, client: AsyncClient) -> None:
         import jwt
-        from app.core.config import get_settings
 
-        settings = get_settings()
         forged = jwt.encode(
             {"sub": str(uuid.uuid4()), "typ": "access", "iat": 0, "exp": 9999999999, "jti": "x"},
             key="",
@@ -281,6 +278,7 @@ class TestAuthTokenValidation:
 
     async def test_non_access_token_type_rejected(self, client: AsyncClient) -> None:
         import jwt
+
         from app.core.config import get_settings
 
         settings = get_settings()
@@ -296,26 +294,26 @@ class TestAuthTokenValidation:
 class TestAuthSessionIsolation:
     """Tests for multi-user session isolation."""
 
-    async def test_users_cannot_access_each_others_data(
-        self, client: AsyncClient
-    ) -> None:
+    async def test_users_cannot_access_each_others_data(self, client: AsyncClient) -> None:
         email1 = f"user1_{uuid.uuid4().hex[:8]}@example.com"
         email2 = f"user2_{uuid.uuid4().hex[:8]}@example.com"
         password = "TestPass123!"
 
         # Register user 1
-        await client.post("/auth/register", json={"email": email1, "password": password, "name": "User 1"})
+        await client.post(
+            "/auth/register", json={"email": email1, "password": password, "name": "User 1"}
+        )
         # Register user 2
-        await client.post("/auth/register", json={"email": email2, "password": password, "name": "User 2"})
+        await client.post(
+            "/auth/register", json={"email": email2, "password": password, "name": "User 2"}
+        )
 
         # Login as user 1
         login1 = await client.post("/auth/login", json={"email": email1, "password": password})
         token1 = login1.json()["access_token"]
 
         # Login as user 2 (in same client, different session)
-        client2 = AsyncClient(
-            transport=client._transport, base_url="http://test"
-        )
+        client2 = AsyncClient(transport=client._transport, base_url="http://test")
         login2 = await client2.post("/auth/login", json={"email": email2, "password": password})
         token2 = login2.json()["access_token"]
 
