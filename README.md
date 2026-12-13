@@ -5,7 +5,7 @@ monitors (a URL, a check interval and a set of assertions), a background worker
 checks them on schedule, failures open incidents and notify the team over
 email/Slack/Discord, and each org can publish a no-login public status page.
 
-[![CI Pipeline](https://github.com/your-org/pingboard/workflows/CI/CD%20Pipeline/badge.svg?branch=main&event=push)](https://github.com/your-org/pingboard/actions?query=workflow%3A%22CI%2FCD+Pipeline%22)
+[![CI Pipeline](https://github.com/Minhaj225/PingBoard/workflows/CI/CD%20Pipeline/badge.svg?branch=main&event=push)](https://github.com/Minhaj225/PingBoard/actions?query=workflow%3A%22CI%2FCD+Pipeline%22)
 
 **Stack:** React + TypeScript + Tailwind · FastAPI (async) · PostgreSQL 16 · Redis 7 · ARQ · Docker · JWT/OAuth
 
@@ -312,44 +312,57 @@ pingboard/
 
 ## Production Setup
 
-For production deployments, use `docker-compose.prod.yml` which configures the stack
-for a proper production environment:
+`docker-compose.prod.yml` runs the stack from built images with no source bind
+mounts. `.env` must exist before you run it (`docker compose` fails without the
+file), so copy the example first:
 
 ```bash
 cp .env.example .env
 # Edit .env and set required values:
-#   DOCKER_UID / DOCKER_GID to match your host user
-#   JWT_SECRET with a strong random value
-#   POSTGRES_PORT / REDIS_PORT if default ports are taken
+#   JWT_SECRET with a strong random value (openssl rand -hex 32)
+#   POSTGRES_PASSWORD to something other than the default
 #   WEB_PORT if 80 is already in use
+#   CORS_ORIGINS / FRONTEND_URL to your public URL, if it is not served
+#   from the same origin as the page
 
 docker compose -f docker-compose.prod.yml up --build -d
 ```
 
-The production compose file includes:
+The compose file forces `ENV=prod` (JSON logs, `Secure` refresh cookie) even
+though `.env.example` says `dev`. The `Secure` cookie only works over HTTPS (or
+`http://localhost`), so put TLS in front of nginx for a real deployment.
 
 | Service | Role |
 | ------- | ---- |
 | `db` | PostgreSQL 16 with data persistence |
 | `redis` | Redis 7 for cache, rate limits, and ARQ job queue |
-| `api` | FastAPI + Uvicorn in production mode |
+| `api` | FastAPI + Uvicorn, run from the built image (not published to the host) |
 | `worker` | ARQ worker for scheduled checks |
-| `nginx` | Static frontend served via Nginx with API proxy |
+| `nginx` | Built from `frontend/Dockerfile` (`prod` target): serves the SPA and proxies `/api/` to the API |
+
+The SPA is built with `VITE_API_URL=/api`, and nginx strips that prefix before
+proxying, so the API's own routes (`/auth`, `/monitors`, ...) are unchanged. For
+the same reason the prod file sets `REFRESH_COOKIE_PATH=/api/auth`.
 
 ### Health checks
 
-All services define `restart: unless-stopped` and explicit health checks. The API
-and readiness endpoints are available at `http://localhost:8000/health` and
-`http://localhost:8000/health/ready` (liveness pings DB + Redis). Nginx serves
-the frontend on port 80 (or `${WEB_PORT:-80}`).
+All services define `restart: unless-stopped`; the API has a container health
+check. Everything is reached through nginx on port 80 (or `${WEB_PORT:-80}`):
+`/` is the app, `/health` is liveness and `/health/ready` is readiness (pings DB
++ Redis), and the API is at `/api/` (docs at `/api/docs`).
 
 ### Deployment to cloud platforms
 
-| Platform | Steps |
+The prod file builds and runs several services that talk to each other by
+service name (`db`, `redis`, `api`), and nginx expects to reach `api:8000`.
+Whichever platform you use, set the variables from `.env` and use a strong
+`JWT_SECRET`.
+
+| Platform | Notes |
 | -------- | ----- |
-| **Render** | 1. Connect your GitHub repo. 2. Create a new Web Service pointing at `docker-compose.prod.yml`. 3. Set environment variables from `.env`. 4. Render automatically builds and starts all services. |
-| **Fly.io** | 1. `fly launch` (accept `fly.toml` defaults). 2. Set `env` from `.env` in `fly.toml`. 3. `fly deploy` — Fly uses its own internal network, so services communicate via hostname. |
-| **Railway** | 1. New Project → Deploy from Git. 2. Add the `docker-compose.prod.yml` as the primary service file. 3. Set environment variables in the dashboard. |
+| **Render** | Compose files are not deployed directly. Create a private service for `backend` (API; run `alembic upgrade head` before `uvicorn`), a background worker running `arq app.workers.main.WorkerSettings`, a managed Postgres and Redis, and a web service from `frontend/` (`prod` target) with `VITE_API_URL` set at build time. The frontend's nginx proxies to host `api:8000`, so either keep the API reachable under that name or edit `frontend/nginx.conf`. |
+| **Fly.io** | Fly does not read Compose files. Create one app per image (`backend` for API and worker, `frontend` for nginx), attach Fly Postgres and Redis, and set `DATABASE_URL` / `REDIS_URL`. Change the `proxy_pass` host in `frontend/nginx.conf` to the API app's `.internal` address. |
+| **Railway** | Create one service per component from the repo (`backend` for API and worker, `frontend` for nginx) plus the Postgres and Redis plugins, and set the variables in the dashboard. Point `proxy_pass` in `frontend/nginx.conf` at the API service's private domain. |
 
 ---
 
