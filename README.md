@@ -9,11 +9,12 @@
 ![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 
-[![Watch the 20-second PingBoard demo](docs/media/pingboard-demo.jpg)](docs/media/pingboard-demo.mp4)
 
-> **▶ Watch the 20-second demo** (click the image). Your API goes down and PingBoard
-> flips red after three failed checks. It opens one incident, pings Slack, Discord
-> and email, and keeps a no-login status page with 90 days of honest uptime.
+https://github.com/user-attachments/assets/2bf17473-96e1-4570-8d4b-d86560ca691c
+
+> Your API goes down and PingBoard flips red after three failed checks. It opens one
+> incident, pings Slack, Discord and email, and keeps a no-login status page with
+> 90 days of honest uptime.
 
 ## Table of contents
 
@@ -322,7 +323,6 @@ pingboard/
 │  └─ tests/
 ├─ frontend/
 │  └─ src/{api,components,features,hooks,pages}
-├─ docs/media/              # README demo video
 ├─ docker-compose.yml       # development stack
 └─ docker-compose.prod.yml  # production stack
 ```
