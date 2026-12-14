@@ -26,3 +26,12 @@ dist/
 .idea/
 .vscode/
 dump.rdb
+
+# Generated artifacts (launch-video build, knowledge-graph output)
+brag-output/
+graphify-out/
+
+# Local agent / tool state
+.claude/settings.local.json
+.agents/
+skills-lock.json
