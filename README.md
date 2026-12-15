@@ -286,20 +286,27 @@ docker compose exec api alembic downgrade -1
 | -------- | ---- |
 | `db`     | PostgreSQL 16 with a persistent volume |
 | `redis`  | Redis 7 for caching, rate limits and the ARQ job queue |
-| `api`    | FastAPI + Uvicorn in production mode |
+| `api`    | FastAPI + Uvicorn from the built image, not published to the host |
 | `worker` | ARQ worker for scheduled checks and notifications |
-| `nginx`  | Serves the built frontend and proxies the API |
+| `nginx`  | Built from `frontend/Dockerfile` (`prod` target): serves the SPA and proxies `/api/` to the API |
+
+`.env` must exist before you run it (`docker compose` fails without the file), so copy the example first:
 
 ```bash
 cp .env.example .env
-# Set at least: ENV=prod, a strong JWT_SECRET, DOCKER_UID/DOCKER_GID,
-# CORS_ORIGINS / FRONTEND_URL for your domain, and WEB_PORT if 80 is taken.
+# Set at least: a strong JWT_SECRET (openssl rand -hex 32), a real
+# POSTGRES_PASSWORD, CORS_ORIGINS / FRONTEND_URL for your domain, and
+# WEB_PORT if 80 is taken.
 docker compose -f docker-compose.prod.yml up --build -d
 ```
 
-Every service uses `restart: unless-stopped` and has an explicit health check. `/health` is a liveness probe; `/health/ready` also pings Postgres and Redis. Nginx serves the frontend on `${WEB_PORT:-80}`.
+The prod file forces `ENV=prod` (JSON logs, `Secure` refresh cookie) even though `.env.example` says `dev`. A `Secure` cookie only works over HTTPS (or `http://localhost`), so put TLS in front of nginx for a real deployment.
 
-Any host that can run Docker Compose (a VPS, or a VM on any cloud) can run this file as-is. Platforms that don't run Compose files directly (Render, Railway, Fly.io) need each service defined separately: `api` and `worker` from the backend image, with managed Postgres and Redis in place of `db` and `redis`.
+The SPA is built with `VITE_API_URL=/api` and nginx strips that prefix before proxying, so the API's own routes (`/auth`, `/monitors`, ...) are unchanged. For the same reason the prod file sets `REFRESH_COOKIE_PATH=/api/auth`. Everything is reached through nginx: `/` is the app, `/api/` the API (docs at `/api/docs`).
+
+Every service uses `restart: unless-stopped` and has an explicit health check. `/health` is a liveness probe; `/health/ready` also pings Postgres and Redis. Both are reachable through nginx on `${WEB_PORT:-80}`.
+
+Any host that can run Docker Compose (a VPS, or a VM on any cloud) can run this file as-is. Platforms that don't run Compose files directly (Render, Railway, Fly.io) need each service defined separately: `api` and `worker` from the backend image, with managed Postgres and Redis in place of `db` and `redis`, and the frontend `prod` image for nginx. That image proxies to the host `api:8000`, so point `proxy_pass` in `frontend/nginx.conf` at your API service's private address.
 
 ## Project layout
 
@@ -316,7 +323,6 @@ pingboard/
 │  └─ tests/
 ├─ frontend/
 │  └─ src/{api,components,features,hooks,pages}
-├─ nginx/                   # production reverse proxy
 ├─ docker-compose.yml       # development stack
 └─ docker-compose.prod.yml  # production stack
 ```
