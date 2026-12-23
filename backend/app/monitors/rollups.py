@@ -13,11 +13,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.monitors import partitions
 
 logger = logging.getLogger(__name__)
 
@@ -32,33 +36,70 @@ class RollupStats:
     monitors: int
 
 
-# `date_trunc('hour', …)` is the grouping key, and the INSERT covers exactly one
-# closed hour: rolling up the *current* hour would write a partial row that the
-# next run would have to correct.
+# The hourly job and the backfill share this aggregate, so the two can never
+# disagree about what a rollup contains.
+_AGGREGATE_INTO_ROLLUPS = """
+INSERT INTO rollups_hourly (monitor_id, hour, checks, failures, p95_ms)
+SELECT
+    c.monitor_id,
+    date_trunc('hour', c.checked_at, 'UTC')  AS hour,
+    count(*)                                 AS checks,
+    count(*) FILTER (WHERE NOT c.ok)         AS failures,
+    COALESCE(
+        percentile_cont(0.95) WITHIN GROUP (ORDER BY c.latency_ms)
+            FILTER (WHERE c.latency_ms IS NOT NULL),
+        0
+    )::int                                   AS p95_ms
+FROM check_results c
+WHERE c.checked_at >= :start
+  AND c.checked_at <  :end
+"""
+
+# The INSERT covers exactly one closed hour: rolling up the *current* hour would
+# write a partial row that the next run would have to correct.
 #
 # ON CONFLICT DO UPDATE makes the job idempotent — re-running it for an hour
 # that was already rolled up recomputes rather than failing or double-counting,
 # which matters because a retry after a crash is normal operation.
-_ROLLUP_SQL = text("""
-INSERT INTO rollups_hourly (monitor_id, hour, checks, failures, p95_ms)
-SELECT
-    monitor_id,
-    date_trunc('hour', checked_at)  AS hour,
-    count(*)                        AS checks,
-    count(*) FILTER (WHERE NOT ok)  AS failures,
-    COALESCE(
-        percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms)
-            FILTER (WHERE latency_ms IS NOT NULL),
-        0
-    )::int                          AS p95_ms
-FROM check_results
-WHERE checked_at >= :start
-  AND checked_at <  :end
-GROUP BY monitor_id, date_trunc('hour', checked_at)
+_ROLLUP_SQL = text(
+    _AGGREGATE_INTO_ROLLUPS
+    + """
+GROUP BY c.monitor_id, date_trunc('hour', c.checked_at, 'UTC')
 ON CONFLICT (monitor_id, hour) DO UPDATE
 SET checks   = EXCLUDED.checks,
     failures = EXCLUDED.failures,
     p95_ms   = EXCLUDED.p95_ms
+"""
+)
+
+# Inserts only, never updates. Raw rows for an hour that already has a rollup may
+# be incomplete (row-by-row pruning could stop part-way through an hour), and
+# recomputing from them would replace a correct rollup with a smaller one.
+_BACKFILL_SQL = text(
+    _AGGREGATE_INTO_ROLLUPS  # noqa: S608 - both halves are constants
+    + """
+  AND NOT EXISTS (
+      SELECT 1 FROM rollups_hourly r
+      WHERE r.monitor_id = c.monitor_id
+        AND r.hour = date_trunc('hour', c.checked_at, 'UTC')
+  )
+GROUP BY c.monitor_id, date_trunc('hour', c.checked_at, 'UTC')
+ON CONFLICT (monitor_id, hour) DO NOTHING
+"""
+)
+
+_MISSING_ROLLUPS_SQL = text("""
+SELECT count(*)
+FROM (
+    SELECT DISTINCT monitor_id, date_trunc('hour', checked_at, 'UTC') AS hour
+    FROM check_results
+    WHERE checked_at >= :start
+      AND checked_at <  :end
+) raw
+WHERE NOT EXISTS (
+    SELECT 1 FROM rollups_hourly r
+    WHERE r.monitor_id = raw.monitor_id AND r.hour = raw.hour
+)
 """)
 
 
@@ -81,49 +122,77 @@ def previous_hour(now: datetime) -> datetime:
     return now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
 
 
-async def prune_raw_checks(
-    db: AsyncSession, *, older_than_days: int = RAW_RETENTION_DAYS, batch_size: int = 10_000
-) -> int:
-    """Delete raw check rows older than the retention window.
+async def backfill_missing_rollups(db: AsyncSession, *, start: datetime, end: datetime) -> int:
+    """Summarise closed hours in `[start, end)` that have no rollup yet.
 
-    Deletes in batches rather than one statement: a single DELETE over millions
-    of rows holds locks and bloats WAL for as long as it runs. Only rows that
-    have already been rolled up are eligible, so pruning can never destroy
-    history that was not summarised first.
+    The hourly job only ever looks at the previous hour, so an hour it missed
+    (worker down, job failed) stays missing until this runs. Returns the number
+    of rollups written.
+    """
+    open_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    result = cast(
+        CursorResult[Any],
+        await db.execute(_BACKFILL_SQL, {"start": start, "end": min(end, open_hour)}),
+    )
+    await db.commit()
+    return result.rowcount or 0
+
+
+async def drop_expired_partitions(
+    db: AsyncSession, *, older_than_days: int = RAW_RETENTION_DAYS
+) -> list[date]:
+    """Drop each daily partition that lies entirely outside the retention window.
+
+    A partition is dropped only once every (monitor, hour) in it has a rollup, so
+    retention can never destroy history that was not summarised first. One that
+    cannot be summarised or locked is logged and left for the next run.
     """
     cutoff = datetime.now(UTC) - timedelta(days=older_than_days)
-    total = 0
+    days = await partitions.list_partitions(db)
+    await db.commit()
 
-    while True:
-        result = cast(
-            CursorResult[Any],
-            await db.execute(
-                text("""
-                DELETE FROM check_results
-                WHERE id IN (
-                    SELECT c.id
-                    FROM check_results c
-                    WHERE c.checked_at < :cutoff
-                      AND EXISTS (
-                          SELECT 1 FROM rollups_hourly r
-                          WHERE r.monitor_id = c.monitor_id
-                            AND r.hour = date_trunc('hour', c.checked_at)
-                      )
-                    LIMIT :batch
-                )
-            """),
-                {"cutoff": cutoff, "batch": batch_size},
-            ),
-        )
-        await db.commit()
-        deleted = result.rowcount or 0
-        total += deleted
-        if deleted < batch_size:
+    dropped: list[date] = []
+    for day in sorted(days):
+        start = partitions.day_start(day)
+        end = start + timedelta(days=1)
+        if end > cutoff:
             break
 
-    if total:
-        logger.info("pruned raw check results", extra={"deleted": total, "cutoff": str(cutoff)})
-    return total
+        await backfill_missing_rollups(db, start=start, end=end)
+        try:
+            missing = await partitions.with_lock_retry(
+                db, partial(_drop_if_rolled_up, db, day, start, end)
+            )
+        except DBAPIError as exc:
+            if not partitions.is_lock_failure(exc):
+                raise
+            logger.error("could not lock expired partition; skipping", extra={"day": str(day)})
+            continue
+
+        if missing:
+            logger.error(
+                "expired partition has hours without a rollup; skipping",
+                extra={"day": str(day), "missing_rollups": missing},
+            )
+            continue
+        dropped.append(day)
+
+    if dropped:
+        logger.info("dropped expired partitions", extra={"days": [str(day) for day in dropped]})
+    return dropped
+
+
+async def _drop_if_rolled_up(db: AsyncSession, day: date, start: datetime, end: datetime) -> int:
+    """Drop one partition, or return how many rollups it is still missing.
+
+    The check and the drop share a transaction and the lock is taken first, so no
+    row can arrive in between.
+    """
+    await db.execute(text("LOCK TABLE ONLY check_results IN ACCESS EXCLUSIVE MODE"))
+    missing = int(await db.scalar(_MISSING_ROLLUPS_SQL, {"start": start, "end": end}) or 0)
+    if not missing:
+        await db.execute(text(f"DROP TABLE {partitions.partition_name(day)}"))
+    return missing
 
 
 # Reading uptime from rollups instead of raw rows. Falls back to the raw table

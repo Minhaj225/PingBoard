@@ -18,7 +18,11 @@ from arq.cron import cron
 from app.core.config import get_settings
 from app.core.db import dispose_engine
 from app.core.logging import configure_logging
-from app.workers.maintenance import prune_old_checks, rollup_previous_hour
+from app.workers.maintenance import (
+    create_check_partitions,
+    prune_old_checks,
+    rollup_previous_hour,
+)
 from app.workers.notify import deliver_notification
 from app.workers.runner import run_monitor_check, scheduler_tick
 
@@ -47,6 +51,14 @@ async def startup(ctx: dict[str, Any]) -> None:
         # response as a live one.
         trust_env=False,
     )
+
+    # Before any job runs, because a check with no partition cannot be stored. A
+    # failure here is not fatal: earlier runs normally left days in hand.
+    try:
+        await create_check_partitions(ctx)
+    except Exception:
+        logger.exception("could not create check_results partitions at startup")
+
     logger.info("worker started")
 
 
@@ -73,8 +85,10 @@ class WorkerSettings:
         # A few minutes past the hour, so the hour being summarised is safely
         # closed and any in-flight checks for it have landed.
         cron(rollup_previous_hour, minute={5}, max_tries=2),
-        # Daily, off-peak: pruning is I/O heavy and never urgent.
-        cron(prune_old_checks, hour={4}, minute={20}, max_tries=1),
+        cron(create_check_partitions, hour={3}, minute={50}, max_tries=1),
+        # Daily, off-peak: it reads every raw row to find missed rollups. That can
+        # outlast the default job timeout, which is sized for a single check.
+        cron(prune_old_checks, hour={4}, minute={20}, max_tries=1, timeout=1800),
     ]
 
     on_startup = startup

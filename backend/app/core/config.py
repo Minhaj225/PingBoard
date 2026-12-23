@@ -63,7 +63,8 @@ class Settings(BaseSettings):
     WRITE_RATE_LIMIT_WINDOW_S: int = 60
 
     # --- Retention ---------------------------------------------------------
-    RAW_RETENTION_DAYS: int = 30
+    # At least 1: retention drops whole days, and today's must never qualify.
+    RAW_RETENTION_DAYS: int = Field(default=30, ge=1)
 
     # --- OAuth (optional until Phase 1) ------------------------------------
     GITHUB_CLIENT_ID: str | None = None

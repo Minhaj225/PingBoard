@@ -185,7 +185,7 @@ On the frontend, the route sits **outside** `AuthLayout`, so an anonymous visito
 
 A missing slug and an unpublished page return the same 404, so the endpoint can't be used to discover private slugs. Monitors added to a page are filtered through the owning org: a guessed ID from another tenant is silently dropped rather than published.
 
-Uptime is aggregated in SQL (`generate_series` left-joined to a grouped count) rather than by pulling raw rows into Python. A 90-day window on a 30-second monitor is about 250k rows to produce 90 numbers. Days with no checks show as explicit gaps instead of disappearing, so a monitoring outage never passes for uptime.
+Uptime is aggregated in SQL. Raw checks are kept for only 30 days, so the 90-day bar reads closed hours from `rollups_hourly`, and raw rows only for the current hour and any hour that has no rollup yet. Each hour comes from exactly one source, so nothing is counted twice. Days with no checks show as explicit gaps instead of disappearing, so a monitoring outage never passes for uptime.
 
 </details>
 
@@ -196,7 +196,37 @@ Uptime is aggregated in SQL (`generate_series` left-joined to a grouped count) r
 
 Counts combine exactly; **percentiles do not**. The reported p95 is the worst hour's p95: a deliberate over-estimate, rather than a figure that looks exact and is quietly wrong. For a true p95, query the raw rows within the retention window.
 
-**Retention.** A daily job deletes raw checks older than `RAW_RETENTION_DAYS` (30), in batches, and only rows already covered by a rollup. Pruning can never destroy history that hasn't been summarized first. Beyond that window, history stays at hourly resolution.
+The hourly job only covers the previous hour, so an hour it missed (say, because the worker was down) stays missing until the daily retention job backfills it. The backfill only inserts missing rollups and never overwrites one: the raw rows for an old hour may be incomplete, and recomputing from them would replace a correct figure with a smaller one.
+
+**Partitions.** `check_results` is range-partitioned on `checked_at`, one partition per UTC day (`check_results_p20261223`). The worker creates partitions 7 days ahead, at startup and daily at 03:50, using plain SQL and an advisory lock so that several workers can run it at once.
+
+- The primary key is `(id, checked_at)`, because PostgreSQL requires the partition key in it. The database no longer guarantees that `id` is unique by itself; that now rests on it being a random UUID.
+- There is no DEFAULT partition. If partition creation stays broken for more than 7 days, **checks fail to save**. The worker logs an error as soon as the runway is short, so alert on `partition runway is short`. If the whole stack has been off for over a week, checks can be saved again once the worker has started.
+
+**Retention.** A daily job at 04:20 drops partitions whose entire day is older than `RAW_RETENTION_DAYS` (30), so up to one extra day is kept. Before each drop it backfills missing rollups and checks again; if any are still missing, it logs an error and keeps the partition. Raw checks are never deleted before they have been summarized, and history beyond the window stays at hourly resolution.
+
+The re-check and the drop share one transaction that briefly blocks reads and writes on `check_results`. It waits at most 2 seconds for the lock, tries up to 5 times, then leaves that day for the next run. `DETACH CONCURRENTLY` would avoid that pause, but it cannot share a transaction with the re-check and needs manual recovery if interrupted.
+
+**Measured effect.** 5.43M rows (60 monitors every 30 seconds, 31 days plus the current day), PostgreSQL 16 in Docker with default settings on a local NVMe drive. Query times are medians of 9 warm runs, shown as execution + planning.
+
+| | Plain table | Partitioned |
+| --- | --- | --- |
+| Hourly rollup | 236.8 + 0.1 ms, 56,738 buffers | **9.7 + 0.1 ms, 1,514 buffers** |
+| 30-day uptime endpoint | **0.25 + 0.09 ms**, 84 buffers | 0.33 + 0.71 ms, 84 buffers |
+| Latest 50 checks | **0.04 + 0.03 ms**, 35 buffers | 0.27 + 0.43 ms, 50 buffers |
+| Prune one day (172,800 rows) | 2.10 s, 172,801 dead rows, 24 MB WAL | **0.38 s, 0 dead rows, 226 kB WAL** |
+| Disk space after pruning | unchanged until vacuumed and reused | returned immediately |
+
+Partitioning makes the rollup and pruning much cheaper. It makes the uptime endpoint and latest-checks queries slightly **slower**, because PostgreSQL has to plan across 39 partitions; the difference is under 1 ms. While pruning, the re-check and drop held the table lock for about 0.14 s.
+
+The 90-day status page query went from about 234 ms to 4 ms per monitor. That comes from reading rollups instead of raw rows, not from partitioning: the new query takes about 3 ms on the plain table.
+
+**Upgrading an existing install.** The migration copies every row in one transaction, so a failure leaves the original table untouched. On the dataset above it took 15.9 s: writes to `check_results` were blocked for 14.8 s, updates to `monitors` for 2.4 s, and reads for at most 0.03 s. Expect roughly proportional times for larger tables.
+
+- Keep enough free disk space for a second copy of the table and its indexes (about 1 GB per 5M rows), plus WAL.
+- Stop the worker first if you can. If it is still running, its writes wait and then go to the new table, but a check that waits over 90 s is lost. Avoid running it near five past the hour, when the hourly rollup runs.
+- The API container's health check allows about 70 s. If the migration takes longer, `docker compose up` reports a failure while the migration carries on. Let it finish, then run the command again.
+- `alembic downgrade` restores the plain table with all remaining rows. Days already dropped by retention cannot be recovered.
 
 **Caching.** Public status pages (30s) and uptime figures (60s) are cached in Redis with a TTL and no invalidation. These aggregates change continuously, so a short window of staleness is invisible. A Redis outage makes things slower but never broken, because every path falls back to computing the value. Responses carry `X-Cache: HIT|MISS`.
 

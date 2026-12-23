@@ -14,6 +14,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     String,
     Text,
     Uuid,
@@ -82,18 +83,28 @@ class Monitor(UUIDMixin, TimestampMixin, Base):
 
 
 class CheckResult(UUIDMixin, Base):
-    """One HTTP probe. High-volume table — append-only, never updated."""
+    """One HTTP probe. High-volume table — append-only, never updated.
+
+    Partitioned by UTC day; `app.monitors.partitions` creates the children.
+    """
 
     __tablename__ = "check_results"
-    # History is always read newest-first, so the index is ordered to match and
-    # the planner can walk it without a sort.
-    __table_args__ = (Index("ix_check_results_monitor_checked", "monitor_id", desc("checked_at")),)
+    __table_args__ = (
+        # PostgreSQL requires the partition key in every unique constraint, so
+        # `id` alone is only unique by virtue of being a random UUID. Spelled
+        # out because the mixin's `id` would otherwise be placed last.
+        PrimaryKeyConstraint("id", "checked_at"),
+        # History is always read newest-first, so the index is ordered to match
+        # and the planner can walk it without a sort.
+        Index("ix_check_results_monitor_checked", "monitor_id", desc("checked_at")),
+        {"postgresql_partition_by": "RANGE (checked_at)"},
+    )
 
     monitor_id: Mapped[UUID] = mapped_column(
         Uuid, ForeignKey("monitors.id", ondelete="CASCADE"), nullable=False
     )
     checked_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
+        DateTime(timezone=True), primary_key=True, server_default=func.now()
     )
     ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
     status_code: Mapped[int | None] = mapped_column(Integer)

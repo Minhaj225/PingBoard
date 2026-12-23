@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 # The app reads its configuration from the environment through the cached
@@ -23,6 +24,8 @@ os.environ["WRITE_RATE_LIMIT"] = "100000"
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -34,8 +37,14 @@ from app.core.config import Settings, get_settings
 from app.core.db import Base
 from app.core.models_registry import __all__ as _  # noqa: F401 - registers models
 from app.main import create_app
+from app.monitors.partitions import create_partitions
 
 get_settings.cache_clear()
+
+# `create_all` builds the partitioned parent but no children, and an insert with
+# no matching partition is an error.
+PARTITION_DAYS_BACK = 35
+PARTITION_DAYS_AHEAD = 7
 
 
 @pytest.fixture(scope="session")
@@ -57,11 +66,50 @@ async def test_engine(test_settings: Settings) -> AsyncIterator[AsyncEngine]:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
+    today = datetime.now(UTC).date()
+    async with AsyncSession(engine) as session:
+        await create_partitions(
+            session,
+            start=today - timedelta(days=PARTITION_DAYS_BACK),
+            end=today + timedelta(days=PARTITION_DAYS_AHEAD),
+        )
+        await session.commit()
+
     yield engine
 
     # Clean up
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+
+@pytest.fixture
+async def scratch_url(test_settings: Settings) -> AsyncIterator[str]:
+    """An empty database of its own, for tests that must really commit.
+
+    Partition DDL, lock contention between connections and migrations cannot be
+    tested inside the rolled-back transaction `db_session` provides.
+    """
+    url = make_url(test_settings.database_url_str)
+    name = f"{url.database}_{uuid4().hex[:12]}"
+    admin = create_async_engine(url, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as conn:
+        await conn.execute(text(f'CREATE DATABASE "{name}"'))
+    try:
+        yield url.set(database=name).render_as_string(hide_password=False)
+    finally:
+        async with admin.connect() as conn:
+            await conn.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
+        await admin.dispose()
+
+
+@pytest.fixture
+async def scratch_sessions(scratch_url: str) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Independent committing sessions on a scratch schema with no partitions."""
+    engine = create_async_engine(scratch_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 
 

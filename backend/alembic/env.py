@@ -6,6 +6,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
+from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 from sqlalchemy.pool import NullPool
@@ -39,9 +40,29 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    partitions: set[str] | None = None
+
+    def include_name(name: str | None, type_: str, parent_names: object) -> bool:
+        """Hide child partitions, which the worker creates and drops.
+
+        Autogenerate would otherwise propose dropping every one. Decided from
+        the catalog, not the name, so a stray table is still reported.
+        """
+        nonlocal partitions
+        if type_ != "table":
+            return True
+        if partitions is None:
+            # Queried on first use: running it before `configure` would open a
+            # transaction that Alembic then leaves uncommitted.
+            partitions = set(
+                connection.scalars(text("SELECT relname FROM pg_class WHERE relispartition"))
+            )
+        return name not in partitions
+
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
+        include_name=include_name,
         compare_type=True,
         compare_server_default=True,
     )
